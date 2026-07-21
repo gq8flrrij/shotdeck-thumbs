@@ -259,6 +259,16 @@ jobs:
             SHARD=${{ matrix.shard }}
             BAKED=$(python3 -c "import json; d=json.load(open('../shard_${SHARD}_summary.json')); print(d['baked'])")
             git commit -m "Shard $SHARD: baked $BAKED thumbnails"
-            git push
-            echo "Pushed $BAKED thumbnails for shard $SHARD"
+            # Retry push with rebase — all 16 shards push to the same repo,
+            # so concurrent pushes race. Pull-rebase-push with retry resolves this.
+            for attempt in 1 2 3 4 5; do
+              if git push; then
+                echo "Pushed $BAKED thumbnails for shard $SHARD (attempt $attempt)"
+                exit 0
+              fi
+              echo "Push failed (attempt $attempt) — pulling and retrying..."
+              git pull --rebase origin main || true
+            done
+            echo "FAILED to push after 5 attempts"
+            exit 1
           fi
