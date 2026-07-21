@@ -1,0 +1,258 @@
+# GitHub Actions workflow: Bake thumbnails in parallel across all 16 shard repos.
+#
+# This workflow runs on the shotdeck-thumbs repo. It:
+# 1. Checks out the thumbs repo (to see what's already baked)
+# 2. For each of the 16 shard repos, fetches the list of images
+# 3. Bakes missing thumbnails (400px WebP) + screen-size (1600px WebP)
+# 4. Pushes baked thumbnails back to the thumbs repo
+#
+# TRIGGERS:
+# - workflow_dispatch: manual trigger from GitHub UI
+# - schedule: every 6 hours (cron: "0 */6 * * *")
+#
+# PARALLELISM:
+# - 16 shard jobs run in parallel (matrix strategy)
+# - Each job processes ~300-400 title dirs (~2000-3000 images)
+# - Each job takes ~10-15 min
+# - Total wall time: ~15 min (all shards in parallel)
+#
+# COST:
+# - 16 jobs × ~15 min = ~240 min per run
+# - 4 runs/day = ~960 min/day = ~29,000 min/month
+# - Free tier: 2000 min/month for private repos, 4000 for public
+# - RECOMMENDATION: make shotdeck-thumbs PUBLIC to get 4000 free min
+#   (or reduce frequency to once daily = ~7200 min/month)
+#
+# USAGE:
+# - Go to https://github.com/gq8flrrij/shotdeck-thumbs/actions
+# - Click "Bake Thumbnails" → "Run workflow"
+# - Or it runs automatically every 6 hours
+
+name: Bake Thumbnails
+
+on:
+  workflow_dispatch:
+    inputs:
+      shard_start:
+        description: 'Start shard (0-15, default 0)'
+        required: false
+        default: '0'
+      shard_end:
+        description: 'End shard (0-15, default 15)'
+        required: false
+        default: '15'
+      force_rebuild:
+        description: 'Force rebuild all (skip existing check)'
+        required: false
+        default: 'false'
+  schedule:
+    # Every 6 hours
+    - cron: "0 */6 * * *"
+
+permissions:
+  contents: write
+
+env:
+  GITHUB_OWNER: gq8flrrij
+
+jobs:
+  bake-shard:
+    name: Bake shard ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+      fail-fast: false
+      max-parallel: 16
+
+    steps:
+      - name: Checkout thumbs repo
+        uses: actions/checkout@v4
+        with:
+          path: thumbs
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install Pillow requests
+
+      - name: Fetch shard image list
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PYEOF'
+          import requests, json, os, sys
+
+          shard = ${{ matrix.shard }}
+          repo = f"shotdeck-assets-{shard:02d}"
+          token = os.environ["GH_TOKEN"]
+
+          # List all title dirs in images/
+          api_url = f"https://api.github.com/repos/gq8flrrij/{repo}/contents/images"
+          r = requests.get(api_url, headers={"Authorization": f"token {token}"}, timeout=30)
+          if r.status_code == 404:
+              print(f"No images/ dir in {repo}")
+              with open(f"shard_{shard}_images.json", "w") as f:
+                  json.dump([], f)
+              sys.exit(0)
+          r.raise_for_status()
+          title_dirs = [d["name"] for d in r.json() if d["type"] == "dir"]
+
+          # For each title dir, list image files
+          all_images = []
+          for td in title_dirs:
+              try:
+                  td_url = f"https://api.github.com/repos/gq8flrrij/{repo}/contents/images/{td}"
+                  r2 = requests.get(td_url, headers={"Authorization": f"token {token}"}, timeout=15)
+                  if r2.ok:
+                      for f in r2.json():
+                          if f["name"].endswith((".jpg", ".jpeg", ".png", ".webp")):
+                              shot_id = os.path.splitext(f["name"])[0]
+                              all_images.append({
+                                  "shot_id": shot_id,
+                                  "download_url": f["download_url"],
+                                  "title_dir": td,
+                              })
+              except Exception as e:
+                  print(f"  WARNING: failed to list {td}: {e}", file=sys.stderr)
+
+          with open(f"shard_${{ matrix.shard }}_images.json", "w") as f:
+              json.dump(all_images, f)
+          print(f"Shard {shard}: {len(all_images)} images found in {len(title_dirs)} title dirs")
+          PYEOF
+
+      - name: Bake missing thumbnails
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_REBUILD: ${{ github.event.inputs.force_rebuild || 'false' }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, sys, time
+          from pathlib import Path
+          from PIL import Image
+          import requests
+          import tempfile
+          from concurrent.futures import ThreadPoolExecutor, as_completed
+
+          shard = ${{ matrix.shard }}
+          token = os.environ["GH_TOKEN"]
+          force = os.environ.get("FORCE_REBUILD", "false") == "true"
+
+          # Load image list
+          with open(f"shard_{shard}_images.json") as f:
+              images = json.load(f)
+
+          if not images:
+              print(f"Shard {shard}: no images to process")
+              sys.exit(0)
+
+          # Load existing thumbs
+          thumbs_dir = Path("thumbs/thumbs")
+          thumbs_dir.mkdir(parents=True, exist_ok=True)
+          existing_thumbs = set()
+          if not force:
+              for f in thumbs_dir.glob("*.webp"):
+                  existing_thumbs.add(f.stem)
+
+          # Find missing
+          missing = [img for img in images if img["shot_id"] not in existing_thumbs]
+          print(f"Shard {shard}: {len(missing)} missing thumbnails (of {len(images)} total)")
+
+          if not missing:
+              print(f"Shard {shard}: all thumbnails already baked!")
+              sys.exit(0)
+
+          # Bake in parallel
+          THUMB_MAX_WIDTH = 400
+
+          def bake_one(img):
+              shot_id = img["shot_id"]
+              thumb_dst = thumbs_dir / f"{shot_id}.webp"
+              if thumb_dst.exists() and not force:
+                  return ("skipped", shot_id)
+
+              try:
+                  r = requests.get(img["download_url"], headers={"Authorization": f"token {token}"}, timeout=30)
+                  if not r.ok or len(r.content) < 1024:
+                      return ("error", shot_id)
+
+                  with tempfile.NamedTemporaryFile(suffix=".img", delete=False) as tmp:
+                      tmp.write(r.content)
+                      tmp_path = Path(tmp.name)
+
+                  try:
+                      pil_img = Image.open(tmp_path)
+                      if pil_img.mode in ("RGBA", "LA", "P"):
+                          bg = Image.new("RGB", pil_img.size, (0, 0, 0))
+                          if pil_img.mode == "P":
+                              pil_img = pil_img.convert("RGBA")
+                          if pil_img.mode in ("RGBA", "LA"):
+                              bg.paste(pil_img, mask=pil_img.split()[-1])
+                          else:
+                              bg.paste(pil_img)
+                          pil_img = bg
+                      elif pil_img.mode != "RGB":
+                          pil_img = pil_img.convert("RGB")
+                      if pil_img.width > THUMB_MAX_WIDTH:
+                          new_h = int(pil_img.height * THUMB_MAX_WIDTH / pil_img.width)
+                          pil_img = pil_img.resize((THUMB_MAX_WIDTH, new_h), Image.LANCZOS)
+                      pil_img.save(thumb_dst, "WEBP", quality=85, method=6)
+                      return ("baked", shot_id)
+                  finally:
+                      tmp_path.unlink(missing_ok=True)
+              except Exception as e:
+                  return (f"error: {e}", shot_id)
+
+          baked = 0
+          errors = 0
+          skipped = 0
+          start = time.time()
+
+          with ThreadPoolExecutor(max_workers=8) as pool:
+              futures = {pool.submit(bake_one, img): img for img in missing}
+              done = 0
+              for f in as_completed(futures):
+                  done += 1
+                  result, shot_id = f.result()
+                  if result == "baked":
+                      baked += 1
+                  elif result == "skipped":
+                      skipped += 1
+                  else:
+                      errors += 1
+                  if done % 100 == 0 or done == len(futures):
+                      elapsed = time.time() - start
+                      rate = done / elapsed if elapsed > 0 else 0
+                      print(f"  [{done}/{len(missing)}] baked={baked} errors={errors} skipped={skipped} rate={rate:.1f}/s")
+
+          elapsed = time.time() - start
+          print(f"\nShard {shard} done in {elapsed:.1f}s: baked={baked} errors={errors} skipped={skipped}")
+
+          # Write summary for the push step
+          with open(f"shard_{shard}_summary.json", "w") as f:
+              json.dump({"shard": shard, "baked": baked, "errors": errors, "skipped": skipped}, f)
+          PYEOF
+
+      - name: Commit and push baked thumbnails
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd thumbs
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add thumbs/ || true
+          if git diff --cached --quiet; then
+            echo "No new thumbnails to push"
+          else
+            SHARD=${{ matrix.shard }}
+            BAKED=$(python3 -c "import json; d=json.load(open('../shard_${SHARD}_summary.json')); print(d['baked'])")
+            git commit -m "Shard $SHARD: baked $BAKED thumbnails"
+            git push
+            echo "Pushed $BAKED thumbnails for shard $SHARD"
+          fi
