@@ -1,0 +1,43 @@
+# Vercel configuration for shotdeck-thumbs — image CDN
+#
+# This deploys the thumbnails as a fast CDN-served static site.
+# Thumbnails are served from /thumbs/<shotId>.webp with aggressive caching.
+#
+# Setup:
+# 1. Go to https://vercel.com and import the shotdeck-thumbs repo
+# 2. Use this vercel.json (already in the repo)
+# 3. Deploy — Vercel will serve all files in /thumbs/ as static assets
+#
+# After deployment, thumbnails are available at:
+#   https://shotdeck-thumbs.vercel.app/thumbs/<shotId>.webp
+#
+# Update src/app/api/proxy/thumb/[shotid]/route.ts to try Vercel CDN first,
+# then fall back to local/shard.
+#
+# Bandwidth: 100GB/month free tier. Each thumb is ~3-5KB. 100GB / 4KB =
+# ~25M requests/month. For 50K thumbnails with moderate traffic, this is fine.
+# If we exceed 100GB, upgrade to Vercel Pro ($20/mo, 1TB bandwidth).
+
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "version": 2,
+  "name": "shotdeck-thumbs",
+  "public": true,
+  "headers": [
+    {
+      "source": "/thumbs/(.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=31536000, immutable"
+        },
+        {
+          "key": "Content-Type",
+          "value": "image/webp"
+        }
+      ]
+    }
+  ],
+  "cleanUrls": true,
+  "trailingSlash": false
+}
