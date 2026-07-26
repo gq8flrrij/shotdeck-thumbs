@@ -107,8 +107,8 @@ jobs:
           SHARD_START: ${{ github.event.inputs.shard_start || '0' }}
           SHARD_END: ${{ github.event.inputs.shard_end || '15' }}
         run: |
-          python3 - <<'PYEOF'
-          import json, os, sys, urllib.request, urllib.error
+          cat > /tmp/gate.py << 'GATE_EOF'
+          import json, os, sys, urllib.request, urllib.error, base64
 
           owner = os.environ["GITHUB_OWNER"]
           token = os.environ["GH_TOKEN"]
@@ -125,14 +125,11 @@ jobs:
               with urllib.request.urlopen(req, timeout=30) as r:
                   return json.loads(r.read())
 
-          # Load lastsync map from this thumbs repo (root file). If missing,
-          # treat all shards as changed (first-run case).
           lastsync = {}
           try:
               data = gh(f"https://api.github.com/repos/{owner}/shotdeck-thumbs/contents/.shard-lastsync.json")
-              import base64
               lastsync = json.loads(base64.b64decode(data["content"]).decode("utf-8"))
-              print(f"Loaded lastsync ({len(lastsync)} entries): {lastsync}")
+              print(f"Loaded lastsync ({len(lastsync)} entries)")
           except urllib.error.HTTPError as e:
               if e.code == 404:
                   print("No .shard-lastsync.json yet — treating all shards as changed (first run)")
@@ -141,8 +138,6 @@ jobs:
           except Exception as e:
               print(f"WARNING: could not load lastsync ({e}) — treating all shards as changed")
 
-          # Fetch each shard's HEAD commit SHA. Range filter applies (manual
-          # dispatch may specify shard_start..shard_end subset).
           changed = []
           unchanged = []
           for n in range(0, 16):
@@ -152,33 +147,29 @@ jobs:
               try:
                   data = gh(f"https://api.github.com/repos/{owner}/{repo}/commits?per_page=1")
                   if not data:
-                      print(f"  shard {n:02d}: no commits (empty repo) — skipping")
                       continue
                   sha = data[0]["sha"]
                   last = lastsync.get(str(n)) or lastsync.get(f"shard-{n:02d}")
                   if force or last != sha:
                       changed.append(n)
-                      print(f"  shard {n:02d}: CHANGED (head={sha[:8]}, lastsync={(last or 'none')[:8]})")
+                      print(f"  shard {n:02d}: CHANGED (head={sha[:8]})")
                   else:
                       unchanged.append(n)
-                      print(f"  shard {n:02d}: unchanged (head={sha[:8]})")
+                      print(f"  shard {n:02d}: unchanged")
               except Exception as e:
-                  # On error, treat as changed (safer — bake will retry)
                   changed.append(n)
-                  print(f"  shard {n:02d}: ERROR fetching SHA ({e}) — treating as changed")
+                  print(f"  shard {n:02d}: ERROR ({e}) — treating as changed")
 
           any_changes = "true" if (changed or force) else "false"
-
-          # GitHub Actions outputs — JSON array for matrix, boolean string for `if:`.
-          print(f"\nDecision: changed={changed} unchanged={unchanged} force={force}")
+          print(f"Decision: changed={changed} force={force}")
           print(f"any-changes={any_changes}")
 
-          # Write outputs. Note: GITHUB_OUTPUT is the modern way (vs set-output).
           out = os.environ["GITHUB_OUTPUT"]
           with open(out, "a") as f:
               f.write(f"shards={json.dumps(changed)}\n")
               f.write(f"any={any_changes}\n")
-          PYEOF
+          GATE_EOF
+          python3 /tmp/gate.py
 
   # ---------------------------------------------------------------------------
   # BAKE JOB: matrix over changed shards only (or all 16 if force_rebuild).
