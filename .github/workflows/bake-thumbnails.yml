@@ -167,7 +167,7 @@ jobs:
 
     steps:
       - name: Checkout thumbs repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           path: thumbs
           token: ${{ secrets.SHARD_ACCESS_TOKEN || secrets.GITHUB_TOKEN }}
@@ -175,7 +175,7 @@ jobs:
           fetch-depth: 1
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
@@ -394,7 +394,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout thumbs repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           path: thumbs
           token: ${{ secrets.SHARD_ACCESS_TOKEN || secrets.GITHUB_TOKEN }}
