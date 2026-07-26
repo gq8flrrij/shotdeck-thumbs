@@ -102,6 +102,7 @@ jobs:
         id: detect
         env:
           GH_TOKEN: ${{ secrets.SHARD_ACCESS_TOKEN || secrets.GITHUB_TOKEN }}
+          GITHUB_OWNER: ${{ env.GITHUB_OWNER }}
           FORCE_REBUILD: ${{ github.event.inputs.force_rebuild || 'false' }}
           SHARD_START: ${{ github.event.inputs.shard_start || '0' }}
           SHARD_END: ${{ github.event.inputs.shard_end || '15' }}
@@ -433,6 +434,7 @@ jobs:
       - name: Fetch + write new lastsync map
         env:
           GH_TOKEN: ${{ secrets.SHARD_ACCESS_TOKEN || secrets.GITHUB_TOKEN }}
+          GITHUB_OWNER: ${{ env.GITHUB_OWNER }}
         run: |
           python3 - <<'PYEOF'
           import json, os, urllib.request, base64
