@@ -204,8 +204,8 @@ jobs:
           url = f"https://x-access-token:{token}@github.com/{owner}/{repo}.git"
           print(f"Cloning {repo} (depth 1) to {tmp} ...")
           r = subprocess.run(
-              ["git", "clone", "--depth", "1", url, str(tmp / "shard")],
-              capture_output=True, text=True, timeout=300,
+              ["git", "clone", "--depth", "1", "--filter=blob:none", url, str(tmp / "shard")],
+              capture_output=True, text=True, timeout=900,
           )
           if r.returncode != 0:
               print(f"git clone failed: {r.stderr}", file=sys.stderr)
