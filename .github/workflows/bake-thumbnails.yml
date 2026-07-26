@@ -138,7 +138,7 @@ jobs:
             LAST=$(echo "$LASTSYNC" | jq -r ".[\"$n\"] // .[\"shard-$(printf '%02d' $n)\"] // empty")
             
             if [ "$FORCE_REBUILD" = "true" ] || [ "$LAST" != "$SHA" ]; then
-              CHANGED=$(echo "$CHANGED" | jq ". + [$n]")
+              CHANGED=$(echo "$CHANGED" | jq -c ". + [$n]")
               ANY="true"
               echo "  shard $REPO: CHANGED (head=${SHA:0:8})"
             else
@@ -147,7 +147,6 @@ jobs:
           done
           
           echo "Decision: changed=$CHANGED force=$FORCE_REBUILD"
-          echo "any-changes=$ANY"
           echo "shards=$CHANGED" >> "$GITHUB_OUTPUT"
           echo "any=$ANY" >> "$GITHUB_OUTPUT"
   # ---------------------------------------------------------------------------
