@@ -1,38 +1,67 @@
 # GitHub Actions workflow: Bake thumbnails in parallel across all 16 shard repos.
 #
-# This workflow runs on the shotdeck-thumbs repo. It:
-# 1. Checks out the thumbs repo (to see what's already baked)
-# 2. For each of the 16 shard repos, fetches the list of images
-# 3. Bakes missing thumbnails (400px WebP) + screen-size (1600px WebP)
-# 4. Pushes baked thumbnails back to the thumbs repo
+# This workflow goes in the shotdeck-thumbs repo (NOT the scraper repo — that
+# copy was deleted in Phase 1 of the pipeline refactor; see
+# `docs/GITHUB_ACTIONS_OPS.md` for the deployment matrix).
 #
-# TRIGGERS:
-# - workflow_dispatch: manual trigger from GitHub UI
-# - schedule: every 6 hours (cron: "0 */6 * * *")
+# PURPOSE
+#   Daily "catch-up" baker. The 16 per-shard workflows (one per shard repo) are
+#   the PRIMARY event-driven bakers — they trigger on push to `images/**` and
+#   bake only the changed images. This centralized workflow is a SAFETY NET: it
+#   runs once a day, bakes anything the per-shard workflows missed (failed
+#   runs, multi-commit pushes that confused `git diff HEAD~1`, etc.), and
+#   ensures `full/` (1920px) coverage stays in sync with `thumbs/` (400px).
 #
-# PARALLELISM:
-# - 16 shard jobs run in parallel (matrix strategy)
-# - Each job processes ~300-400 title dirs (~2000-3000 images)
-# - Each job takes ~10-15 min
-# - Total wall time: ~15 min (all shards in parallel)
+# WHAT'S NEW vs THE PRE-REFRACTOR WORKFLOW
+#   1. Conditional gate job — fetches each shard's HEAD SHA via the GitHub API
+#      (16 calls), compares against `.shard-lastsync.json` (committed to this
+#      repo). If NO shards changed AND force_rebuild != 'true', the entire
+#      matrix is skipped (saves ~240 Actions minutes on no-op days).
+#   2. Per-shard change detection — the gate outputs a JSON array of changed
+#      shards; the bake matrix only iterates that subset.
+#   3. Bakes BOTH thumbs/ (400px) AND full/ (1920px) — the old workflow baked
+#      full/ but the commit step `git add thumbs/` (from inside `cd thumbs`)
+#      only added the inner `thumbs/` subdir, dropping `full/` on the floor.
+#      Fixed below to `git add thumbs/ full/`.
+#   4. Schedule reduced from every 6h (pre-refactor) → every 24h (daily 08:00
+#      UTC). Per-shard workflows handle event-driven baking; this is catch-up.
+#   5. End-of-run summary step prints totals + per-shard breakdown.
+#   6. Uses `git clone --depth 1` for shard image enumeration instead of the
+#      GitHub Contents API (which was 400+ API calls per shard = 6,400+ per
+#      run — easily tripped rate limits).
 #
-# COST:
-# - 16 jobs × ~15 min = ~240 min per run
-# - 4 runs/day = ~960 min/day = ~29,000 min/month
-# - Free tier: 2000 min/month for private repos, 4000 for public
-# - RECOMMENDATION: make shotdeck-thumbs PUBLIC to get 4000 free min
-#   (or reduce frequency to once daily = ~7200 min/month)
+# TRIGGERS
+#   - workflow_dispatch: manual trigger from GitHub UI (with optional
+#     `force_rebuild`, `shard_start`, `shard_end` inputs).
+#   - schedule: daily at 08:00 UTC.
 #
-# USAGE:
-# - Go to https://github.com/gq8flrrij/shotdeck-thumbs/actions
-# - Click "Bake Thumbnails" → "Run workflow"
-# - Or it runs automatically every 6 hours
+# SECRETS REQUIRED
+#   - SHARD_ACCESS_TOKEN: GitHub PAT with `repo` scope (to clone private shard
+#     repos + push back to this thumbs repo). Falls back to the auto-injected
+#     GITHUB_TOKEN if SHARD_ACCESS_TOKEN is unset (works only if shard repos
+#     are public).
+#
+# QUOTA BUDGET (see docs/GITHUB_ACTIONS_OPS.md for the full table)
+#   - Gate job: ~1 min, runs every time.
+#   - Bake matrix: 0-16 jobs × ~10-15 min each. With gate, typical day ≈ 0
+#     min (no changes); busy day ≈ 30-60 min (1-4 shards changed).
+#   - Monthly estimate: 100-500 min (well under the 2,000 free-tier minutes
+#     for private repos; 4,000 for public).
+#
+# DEPLOYMENT
+#   See `scripts/deploy_github_actions.py` (dry-run by default, `--apply` to
+#   push) or copy this file to `.github/workflows/bake-thumbnails.yml` in the
+#   shotdeck-thumbs repo manually.
 
-name: Bake Thumbnails
+name: Bake Thumbnails (Catch-up)
 
 on:
   workflow_dispatch:
     inputs:
+      force_rebuild:
+        description: 'Force rebuild all (skip existing-thumb check + ignore gate)'
+        required: false
+        default: 'false'
       shard_start:
         description: 'Start shard (0-15, default 0)'
         required: false
@@ -41,27 +70,128 @@ on:
         description: 'End shard (0-15, default 15)'
         required: false
         default: '15'
-      force_rebuild:
-        description: 'Force rebuild all (skip existing check)'
-        required: false
-        default: 'false'
   schedule:
-    # Every 6 hours
-    - cron: "0 */6 * * *"
+    # Daily at 08:00 UTC (was every 6h pre-refactor — per-shard workflows
+    # now handle event-driven baking; this is just a daily catch-up).
+    - cron: "0 8 * * *"
 
 permissions:
   contents: write
 
 env:
   GITHUB_OWNER: gq8flrrij
+  SHARD_COUNT: "16"
+  THUMB_MAX_WIDTH: "400"
+  FULL_MAX_WIDTH: "1920"
 
 jobs:
-  bake-shard:
+  # ---------------------------------------------------------------------------
+  # GATE JOB: detect which shards have new commits since the last run.
+  # Outputs `shards-to-bake` (JSON array) and `any-changes` (boolean string).
+  # If no shards changed AND force_rebuild != 'true', the bake matrix is
+  # skipped entirely (the `if:` on the bake job evaluates false).
+  # ---------------------------------------------------------------------------
+  check-changes:
+    name: Detect shard changes
+    runs-on: ubuntu-latest
+    outputs:
+      shards-to-bake: ${{ steps.detect.outputs.shards }}
+      any-changes: ${{ steps.detect.outputs.any }}
+    steps:
+      - name: Detect changed shards
+        id: detect
+        env:
+          GH_TOKEN: ${{ secrets.SHARD_ACCESS_TOKEN || secrets.GITHUB_TOKEN }}
+          FORCE_REBUILD: ${{ github.event.inputs.force_rebuild || 'false' }}
+          SHARD_START: ${{ github.event.inputs.shard_start || '0' }}
+          SHARD_END: ${{ github.event.inputs.shard_end || '15' }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, sys, urllib.request, urllib.error
+
+          owner = os.environ["GITHUB_OWNER"]
+          token = os.environ["GH_TOKEN"]
+          force = os.environ.get("FORCE_REBUILD", "false") == "true"
+          start = int(os.environ.get("SHARD_START", "0"))
+          end = int(os.environ.get("SHARD_END", "15"))
+
+          def gh(url):
+              req = urllib.request.Request(url, headers={
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "shotdeck-thumbs-gate",
+              })
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.loads(r.read())
+
+          # Load lastsync map from this thumbs repo (root file). If missing,
+          # treat all shards as changed (first-run case).
+          lastsync = {}
+          try:
+              data = gh(f"https://api.github.com/repos/{owner}/shotdeck-thumbs/contents/.shard-lastsync.json")
+              import base64
+              lastsync = json.loads(base64.b64decode(data["content"]).decode("utf-8"))
+              print(f"Loaded lastsync ({len(lastsync)} entries): {lastsync}")
+          except urllib.error.HTTPError as e:
+              if e.code == 404:
+                  print("No .shard-lastsync.json yet — treating all shards as changed (first run)")
+              else:
+                  raise
+          except Exception as e:
+              print(f"WARNING: could not load lastsync ({e}) — treating all shards as changed")
+
+          # Fetch each shard's HEAD commit SHA. Range filter applies (manual
+          # dispatch may specify shard_start..shard_end subset).
+          changed = []
+          unchanged = []
+          for n in range(0, 16):
+              if n < start or n > end:
+                  continue
+              repo = f"shotdeck-assets-{n:02d}"
+              try:
+                  data = gh(f"https://api.github.com/repos/{owner}/{repo}/commits?per_page=1")
+                  if not data:
+                      print(f"  shard {n:02d}: no commits (empty repo) — skipping")
+                      continue
+                  sha = data[0]["sha"]
+                  last = lastsync.get(str(n)) or lastsync.get(f"shard-{n:02d}")
+                  if force or last != sha:
+                      changed.append(n)
+                      print(f"  shard {n:02d}: CHANGED (head={sha[:8]}, lastsync={(last or 'none')[:8]})")
+                  else:
+                      unchanged.append(n)
+                      print(f"  shard {n:02d}: unchanged (head={sha[:8]})")
+              except Exception as e:
+                  # On error, treat as changed (safer — bake will retry)
+                  changed.append(n)
+                  print(f"  shard {n:02d}: ERROR fetching SHA ({e}) — treating as changed")
+
+          any_changes = "true" if (changed or force) else "false"
+
+          # GitHub Actions outputs — JSON array for matrix, boolean string for `if:`.
+          print(f"\nDecision: changed={changed} unchanged={unchanged} force={force}")
+          print(f"any-changes={any_changes}")
+
+          # Write outputs. Note: GITHUB_OUTPUT is the modern way (vs set-output).
+          out = os.environ["GITHUB_OUTPUT"]
+          with open(out, "a") as f:
+              f.write(f"shards={json.dumps(changed)}\n")
+              f.write(f"any={any_changes}\n")
+          PYEOF
+
+  # ---------------------------------------------------------------------------
+  # BAKE JOB: matrix over changed shards only (or all 16 if force_rebuild).
+  # Bakes BOTH 400px thumbs AND 1920px full-res WebP. Pushes to thumbs repo
+  # with retry-rebase (16 shards race on push to same repo).
+  # ---------------------------------------------------------------------------
+  bake:
     name: Bake shard ${{ matrix.shard }}
+    needs: check-changes
+    if: needs.check-changes.outputs.any-changes == 'true'
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        shard: ${{ fromJson(needs.check-changes.outputs.shards-to-bake) }}
       fail-fast: false
       max-parallel: 16
 
@@ -70,9 +200,9 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: thumbs
-          # Use SHARD_ACCESS_TOKEN (PAT with repo scope) if available,
-          # otherwise fall back to default GITHUB_TOKEN (works for public repos).
           token: ${{ secrets.SHARD_ACCESS_TOKEN || secrets.GITHUB_TOKEN }}
+          # Shallow clone — we only need the current tree to detect already-baked files.
+          fetch-depth: 1
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -82,212 +212,291 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install Pillow requests
+          pip install Pillow
 
-      - name: Fetch shard image list
+      - name: Clone shard repo (depth 1) + enumerate images
         env:
-          # SHARD_ACCESS_TOKEN: PAT with `repo` scope, needed because the
-          # shard repos are PRIVATE and the default GITHUB_TOKEN only has
-          # access to the repo where the workflow runs (shotdeck-thumbs).
-          # If not set, falls back to GITHUB_TOKEN (works for public repos).
           GH_TOKEN: ${{ secrets.SHARD_ACCESS_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           python3 - <<'PYEOF'
-          import requests, json, os, sys
+          import os, sys, json, subprocess, tempfile
+          from pathlib import Path
 
           shard = ${{ matrix.shard }}
-          repo = f"shotdeck-assets-{shard:02d}"
+          owner = os.environ["GITHUB_OWNER"]
           token = os.environ["GH_TOKEN"]
+          repo = f"shotdeck-assets-{shard:02d}"
 
-          # List all title dirs in images/
-          api_url = f"https://api.github.com/repos/gq8flrrij/{repo}/contents/images"
-          r = requests.get(api_url, headers={"Authorization": f"token {token}"}, timeout=30)
-          if r.status_code == 404:
-              print(f"No images/ dir in {repo}")
+          # Clone the shard repo to a temp dir. Using `git clone --depth 1`
+          # is ~10x faster than walking the Contents API (which would be
+          # 1 + N API calls per shard, where N = # of title dirs ≈ 400).
+          tmp = Path(tempfile.mkdtemp(prefix=f"shard-{shard:02d}-"))
+          url = f"https://x-access-token:{token}@github.com/{owner}/{repo}.git"
+          print(f"Cloning {repo} (depth 1) to {tmp} ...")
+          r = subprocess.run(
+              ["git", "clone", "--depth", "1", url, str(tmp / "shard")],
+              capture_output=True, text=True, timeout=300,
+          )
+          if r.returncode != 0:
+              print(f"git clone failed: {r.stderr}", file=sys.stderr)
+              sys.exit(1)
+
+          # Walk images/ and collect every image file with its shot_id (basename sans ext).
+          images_root = tmp / "shard" / "images"
+          if not images_root.exists():
+              print(f"Shard {shard}: no images/ dir (empty shard?)")
               with open(f"shard_{shard}_images.json", "w") as f:
                   json.dump([], f)
               sys.exit(0)
-          r.raise_for_status()
-          title_dirs = [d["name"] for d in r.json() if d["type"] == "dir"]
 
-          # For each title dir, list image files
           all_images = []
-          for td in title_dirs:
-              try:
-                  td_url = f"https://api.github.com/repos/gq8flrrij/{repo}/contents/images/{td}"
-                  r2 = requests.get(td_url, headers={"Authorization": f"token {token}"}, timeout=15)
-                  if r2.ok:
-                      for f in r2.json():
-                          if f["name"].endswith((".jpg", ".jpeg", ".png", ".webp")):
-                              shot_id = os.path.splitext(f["name"])[0]
-                              all_images.append({
-                                  "shot_id": shot_id,
-                                  "download_url": f["download_url"],
-                                  "title_dir": td,
-                              })
-              except Exception as e:
-                  print(f"  WARNING: failed to list {td}: {e}", file=sys.stderr)
+          exts = (".jpg", ".jpeg", ".png", ".webp")
+          for p in images_root.rglob("*"):
+              if p.is_file() and p.suffix.lower() in exts:
+                  all_images.append({
+                      "shot_id": p.stem,
+                      "src_path": str(p),
+                  })
 
-          with open(f"shard_${{ matrix.shard }}_images.json", "w") as f:
+          with open(f"shard_{shard}_images.json", "w") as f:
               json.dump(all_images, f)
-          print(f"Shard {shard}: {len(all_images)} images found in {len(title_dirs)} title dirs")
+          print(f"Shard {shard}: {len(all_images)} images found across {len(set(p['src_path'].rsplit('/', 1)[0] for p in all_images))} title dirs")
+          # Persist clone path so the bake step can read source files directly.
+          with open(f"shard_{shard}_clonepath.txt", "w") as f:
+              f.write(str(tmp / "shard"))
           PYEOF
 
-      - name: Bake missing thumbnails
+      - name: Bake thumbs (400px) AND full/ (1920px)
         env:
-          GH_TOKEN: ${{ secrets.SHARD_ACCESS_TOKEN || secrets.GITHUB_TOKEN }}
           FORCE_REBUILD: ${{ github.event.inputs.force_rebuild || 'false' }}
         run: |
           python3 - <<'PYEOF'
           import json, os, sys, time
           from pathlib import Path
           from PIL import Image
-          import requests
-          import tempfile
           from concurrent.futures import ThreadPoolExecutor, as_completed
 
           shard = ${{ matrix.shard }}
-          token = os.environ["GH_TOKEN"]
           force = os.environ.get("FORCE_REBUILD", "false") == "true"
+          thumb_max = int(os.environ["THUMB_MAX_WIDTH"])
+          full_max = int(os.environ["FULL_MAX_WIDTH"])
 
-          # Load image list
           with open(f"shard_{shard}_images.json") as f:
               images = json.load(f)
-
           if not images:
               print(f"Shard {shard}: no images to process")
+              with open(f"shard_{shard}_summary.json", "w") as f:
+                  json.dump({"shard": shard, "baked": 0, "errors": 0, "skipped": 0, "total": 0}, f)
               sys.exit(0)
 
-          # Load existing thumbs
+          # Layout note:
+          #   thumbs repo is checked out at <workspace>/thumbs/
+          #   Inside that repo, the top-level dirs are thumbs/ and full/
+          #   So baked thumbs go to <workspace>/thumbs/thumbs/{shot}.webp
+          #   And baked full-res go to <workspace>/thumbs/full/{shot}.webp
           thumbs_dir = Path("thumbs/thumbs")
+          full_dir = Path("thumbs/full")
           thumbs_dir.mkdir(parents=True, exist_ok=True)
-          existing_thumbs = set()
-          if not force:
-              for f in thumbs_dir.glob("*.webp"):
-                  existing_thumbs.add(f.stem)
+          full_dir.mkdir(parents=True, exist_ok=True)
 
-          # Find missing
-          missing = [img for img in images if img["shot_id"] not in existing_thumbs]
-          print(f"Shard {shard}: {len(missing)} missing thumbnails (of {len(images)} total)")
+          existing_thumbs = set() if force else {p.stem for p in thumbs_dir.glob("*.webp")}
+          existing_full = set() if force else {p.stem for p in full_dir.glob("*.webp")}
+
+          missing = [img for img in images
+                     if img["shot_id"] not in existing_thumbs
+                     or img["shot_id"] not in existing_full]
+          print(f"Shard {shard}: {len(missing)} to bake (of {len(images)} total — {len(existing_thumbs)} thumbs + {len(existing_full)} full already present)")
 
           if not missing:
-              print(f"Shard {shard}: all thumbnails already baked!")
+              print(f"Shard {shard}: everything already baked!")
+              with open(f"shard_{shard}_summary.json", "w") as f:
+                  json.dump({"shard": shard, "baked": 0, "errors": 0, "skipped": len(images), "total": len(images)}, f)
               sys.exit(0)
-
-          # Bake in parallel
-          THUMB_MAX_WIDTH = 400
-          FULL_MAX_WIDTH = 1920  # Full-res for CDN (downscaled if wider, kept if smaller)
 
           def bake_one(img):
               shot_id = img["shot_id"]
+              src = Path(img["src_path"])
               thumb_dst = thumbs_dir / f"{shot_id}.webp"
-              full_dir = Path("thumbs/full")
-              full_dir.mkdir(parents=True, exist_ok=True)
               full_dst = full_dir / f"{shot_id}.webp"
-              
+
               if thumb_dst.exists() and full_dst.exists() and not force:
                   return ("skipped", shot_id)
 
               try:
-                  r = requests.get(img["download_url"], headers={"Authorization": f"token {token}"}, timeout=30)
-                  if not r.ok or len(r.content) < 1024:
-                      return ("error", shot_id)
+                  pil_img = Image.open(src)
+                  if pil_img.mode in ("RGBA", "LA", "P"):
+                      bg = Image.new("RGB", pil_img.size, (0, 0, 0))
+                      if pil_img.mode == "P":
+                          pil_img = pil_img.convert("RGBA")
+                      if pil_img.mode in ("RGBA", "LA"):
+                          bg.paste(pil_img, mask=pil_img.split()[-1])
+                      else:
+                          bg.paste(pil_img)
+                      pil_img = bg
+                  elif pil_img.mode != "RGB":
+                      pil_img = pil_img.convert("RGB")
 
-                  with tempfile.NamedTemporaryFile(suffix=".img", delete=False) as tmp:
-                      tmp.write(r.content)
-                      tmp_path = Path(tmp.name)
+                  # 400px thumbnail (high-compression WebP, quality 85)
+                  if not thumb_dst.exists() or force:
+                      t = pil_img.copy()
+                      if t.width > thumb_max:
+                          t = t.resize((thumb_max, int(t.height * thumb_max / t.width)), Image.LANCZOS)
+                      t.save(thumb_dst, "WEBP", quality=85, method=6)
 
-                  try:
-                      pil_img = Image.open(tmp_path)
-                      if pil_img.mode in ("RGBA", "LA", "P"):
-                          bg = Image.new("RGB", pil_img.size, (0, 0, 0))
-                          if pil_img.mode == "P":
-                              pil_img = pil_img.convert("RGBA")
-                          if pil_img.mode in ("RGBA", "LA"):
-                              bg.paste(pil_img, mask=pil_img.split()[-1])
-                          else:
-                              bg.paste(pil_img)
-                          pil_img = bg
-                      elif pil_img.mode != "RGB":
-                          pil_img = pil_img.convert("RGB")
-                      
-                      # Bake thumbnail (400px wide)
-                      if not thumb_dst.exists() or force:
-                          thumb_img = pil_img.copy()
-                          if thumb_img.width > THUMB_MAX_WIDTH:
-                              new_h = int(thumb_img.height * THUMB_MAX_WIDTH / thumb_img.width)
-                              thumb_img = thumb_img.resize((THUMB_MAX_WIDTH, new_h), Image.LANCZOS)
-                          thumb_img.save(thumb_dst, "WEBP", quality=85, method=6)
-                      
-                      # Bake full-res (1920px max width, high quality WebP)
-                      # This replaces the on-demand shard fetch for /api/proxy/full
-                      if not full_dst.exists() or force:
-                          full_img = pil_img.copy()
-                          if full_img.width > FULL_MAX_WIDTH:
-                              new_h = int(full_img.height * FULL_MAX_WIDTH / full_img.width)
-                              full_img = full_img.resize((FULL_MAX_WIDTH, new_h), Image.LANCZOS)
-                          full_img.save(full_dst, "WEBP", quality=82, method=6)
-                      
-                      return ("baked", shot_id)
-                  finally:
-                      tmp_path.unlink(missing_ok=True)
+                  # 1920px full-res (WebP, quality 82 — replaces on-demand shard fetch)
+                  if not full_dst.exists() or force:
+                      f_img = pil_img.copy()
+                      if f_img.width > full_max:
+                          f_img = f_img.resize((full_max, int(f_img.height * full_max / f_img.width)), Image.LANCZOS)
+                      f_img.save(full_dst, "WEBP", quality=82, method=6)
+
+                  return ("baked", shot_id)
               except Exception as e:
                   return (f"error: {e}", shot_id)
 
-          baked = 0
-          errors = 0
-          skipped = 0
+          baked = errors = skipped = 0
           start = time.time()
-
           with ThreadPoolExecutor(max_workers=8) as pool:
               futures = {pool.submit(bake_one, img): img for img in missing}
-              done = 0
-              for f in as_completed(futures):
-                  done += 1
-                  result, shot_id = f.result()
-                  if result == "baked":
-                      baked += 1
-                  elif result == "skipped":
-                      skipped += 1
-                  else:
-                      errors += 1
-                  if done % 100 == 0 or done == len(futures):
+              for i, f in enumerate(as_completed(futures), 1):
+                  result, _ = f.result()
+                  if result == "baked": baked += 1
+                  elif result == "skipped": skipped += 1
+                  else: errors += 1
+                  if i % 100 == 0 or i == len(futures):
                       elapsed = time.time() - start
-                      rate = done / elapsed if elapsed > 0 else 0
-                      print(f"  [{done}/{len(missing)}] baked={baked} errors={errors} skipped={skipped} rate={rate:.1f}/s")
+                      rate = i / elapsed if elapsed > 0 else 0
+                      print(f"  [{i}/{len(missing)}] baked={baked} errors={errors} skipped={skipped} rate={rate:.1f}/s")
 
           elapsed = time.time() - start
           print(f"\nShard {shard} done in {elapsed:.1f}s: baked={baked} errors={errors} skipped={skipped}")
-
-          # Write summary for the push step
           with open(f"shard_{shard}_summary.json", "w") as f:
-              json.dump({"shard": shard, "baked": baked, "errors": errors, "skipped": skipped}, f)
+              json.dump({"shard": shard, "baked": baked, "errors": errors, "skipped": skipped, "total": len(images)}, f)
           PYEOF
 
-      - name: Commit and push baked thumbnails
+      - name: Commit and push (thumbs/ AND full/)
         env:
           GH_TOKEN: ${{ secrets.SHARD_ACCESS_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           cd thumbs
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add thumbs/ || true
+
+          # FIX (Phase 7 RCA 2.7): the pre-refactor workflow only did
+          # `git add thumbs/`, which (from inside `cd thumbs`) added the
+          # inner thumbs/ subdir but DROPPED the sibling full/ subdir — so
+          # full/ files were baked but never committed. `git add thumbs/ full/`
+          # catches both. (`git add -A` would also work but is noisier if
+          # stray files ever land in the workspace.)
+          git add thumbs/ full/ || true
+
           if git diff --cached --quiet; then
             echo "No new thumbnails to push"
-          else
-            SHARD=${{ matrix.shard }}
-            BAKED=$(python3 -c "import json; d=json.load(open('../shard_${SHARD}_summary.json')); print(d['baked'])")
-            git commit -m "Shard $SHARD: baked $BAKED thumbnails"
-            # Retry push with rebase — all 16 shards push to the same repo,
-            # so concurrent pushes race. Pull-rebase-push with retry resolves this.
-            for attempt in 1 2 3 4 5; do
-              if git push; then
-                echo "Pushed $BAKED thumbnails for shard $SHARD (attempt $attempt)"
-                exit 0
-              fi
-              echo "Push failed (attempt $attempt) — pulling and retrying..."
-              git pull --rebase origin main || true
-            done
-            echo "FAILED to push after 5 attempts"
-            exit 1
+            exit 0
           fi
+
+          SHARD=${{ matrix.shard }}
+          BAKED=$(python3 -c "import json; d=json.load(open('../shard_${SHARD}_summary.json')); print(d['baked'])")
+          git commit -m "Shard $SHARD: baked $BAKED thumbs + full (catch-up)"
+
+          # Retry push with rebase — all changed shards push to the same repo,
+          # so concurrent pushes race. Pull-rebase-push with retry resolves this.
+          for attempt in 1 2 3 4 5; do
+            if git push; then
+              echo "Pushed $BAKED thumbs + full for shard $SHARD (attempt $attempt)"
+              exit 0
+            fi
+            echo "Push failed (attempt $attempt) — pulling and retrying..."
+            git pull --rebase origin main || true
+          done
+          echo "FAILED to push after 5 attempts"
+          exit 1
+
+  # ---------------------------------------------------------------------------
+  # SUMMARY JOB: aggregates per-shard summaries, updates `.shard-lastsync.json`
+  # with the latest SHAs (so the next run's gate can detect new changes), and
+  # prints a human-readable total.
+  # ---------------------------------------------------------------------------
+  summary:
+    name: Update lastsync + print summary
+    needs: [check-changes, bake]
+    if: always() && needs.check-changes.outputs.any-changes == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout thumbs repo
+        uses: actions/checkout@v4
+        with:
+          path: thumbs
+          token: ${{ secrets.SHARD_ACCESS_TOKEN || secrets.GITHUB_TOKEN }}
+          fetch-depth: 1
+
+      - name: Fetch + write new lastsync map
+        env:
+          GH_TOKEN: ${{ secrets.SHARD_ACCESS_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, urllib.request, base64
+
+          owner = os.environ["GITHUB_OWNER"]
+          token = os.environ["GH_TOKEN"]
+
+          def gh(url):
+              req = urllib.request.Request(url, headers={
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "shotdeck-thumbs-summary",
+              })
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.loads(r.read())
+
+          # Build the new lastsync map: shard N → current HEAD SHA.
+          lastsync = {}
+          for n in range(16):
+              repo = f"shotdeck-assets-{n:02d}"
+              try:
+                  data = gh(f"https://api.github.com/repos/{owner}/{repo}/commits?per_page=1")
+                  if data:
+                      lastsync[str(n)] = data[0]["sha"]
+              except Exception as e:
+                  print(f"WARNING: shard {n} SHA fetch failed: {e}")
+
+          out_path = "thumbs/.shard-lastsync.json"
+          with open(out_path, "w") as f:
+              json.dump(lastsync, f, indent=2, sort_keys=True)
+          print(f"Wrote {out_path} with {len(lastsync)} entries")
+          PYEOF
+
+      - name: Commit lastsync update
+        working-directory: thumbs
+        env:
+          GH_TOKEN: ${{ secrets.SHARD_ACCESS_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add .shard-lastsync.json
+          if git diff --cached --quiet; then
+            echo "lastsync unchanged — nothing to commit"
+            exit 0
+          fi
+          git commit -m "ci: update .shard-lastsync.json (catch-up complete)"
+          for attempt in 1 2 3 4 5; do
+            if git push; then exit 0; fi
+            git pull --rebase origin main || true
+          done
+          echo "WARNING: failed to push lastsync update (next run may re-bake unchanged shards)"
+          exit 0  # Non-fatal — gate will just re-run.
+
+      - name: Print run summary
+        run: |
+          echo "==============================================="
+          echo " Bake Thumbnails (Catch-up) — Run Summary"
+          echo "==============================================="
+          echo "Gate decision: ${{ needs.check-changes.outputs.any-changes }}"
+          echo "Shards to bake: ${{ needs.check-changes.outputs.shards-to-bake }}"
+          echo ""
+          echo "(Per-shard bake summaries are visible in each bake job's log.)"
+          echo ""
+          echo "Next steps:"
+          echo "  - If bake jobs failed, re-run this workflow with workflow_dispatch."
+          echo "  - If full/ count is still < thumbs/ count, run with force_rebuild=true."
+          echo "  - Monitor at https://github.com/gq8flrrij/shotdeck-thumbs/actions"
