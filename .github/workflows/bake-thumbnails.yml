@@ -104,73 +104,52 @@ jobs:
           GH_TOKEN: ${{ secrets.SHARD_ACCESS_TOKEN || secrets.GITHUB_TOKEN }}
           GITHUB_OWNER: ${{ env.GITHUB_OWNER }}
           FORCE_REBUILD: ${{ github.event.inputs.force_rebuild || 'false' }}
-          SHARD_START: ${{ github.event.inputs.shard_start || '0' }}
-          SHARD_END: ${{ github.event.inputs.shard_end || '15' }}
         run: |
-          cat > /tmp/gate.py << 'GATE_EOF'
-          import json, os, sys, urllib.request, urllib.error, base64
-
-          owner = os.environ["GITHUB_OWNER"]
-          token = os.environ["GH_TOKEN"]
-          force = os.environ.get("FORCE_REBUILD", "false") == "true"
-          start = int(os.environ.get("SHARD_START", "0"))
-          end = int(os.environ.get("SHARD_END", "15"))
-
-          def gh(url):
-              req = urllib.request.Request(url, headers={
-                  "Authorization": f"Bearer {token}",
-                  "Accept": "application/vnd.github+json",
-                  "User-Agent": "shotdeck-thumbs-gate",
-              })
-              with urllib.request.urlopen(req, timeout=30) as r:
-                  return json.loads(r.read())
-
-          lastsync = {}
-          try:
-              data = gh(f"https://api.github.com/repos/{owner}/shotdeck-thumbs/contents/.shard-lastsync.json")
-              lastsync = json.loads(base64.b64decode(data["content"]).decode("utf-8"))
-              print(f"Loaded lastsync ({len(lastsync)} entries)")
-          except urllib.error.HTTPError as e:
-              if e.code == 404:
-                  print("No .shard-lastsync.json yet — treating all shards as changed (first run)")
-              else:
-                  raise
-          except Exception as e:
-              print(f"WARNING: could not load lastsync ({e}) — treating all shards as changed")
-
-          changed = []
-          unchanged = []
-          for n in range(0, 16):
-              if n < start or n > end:
-                  continue
-              repo = f"shotdeck-assets-{n:02d}"
-              try:
-                  data = gh(f"https://api.github.com/repos/{owner}/{repo}/commits?per_page=1")
-                  if not data:
-                      continue
-                  sha = data[0]["sha"]
-                  last = lastsync.get(str(n)) or lastsync.get(f"shard-{n:02d}")
-                  if force or last != sha:
-                      changed.append(n)
-                      print(f"  shard {n:02d}: CHANGED (head={sha[:8]})")
-                  else:
-                      unchanged.append(n)
-                      print(f"  shard {n:02d}: unchanged")
-              except Exception as e:
-                  changed.append(n)
-                  print(f"  shard {n:02d}: ERROR ({e}) — treating as changed")
-
-          any_changes = "true" if (changed or force) else "false"
-          print(f"Decision: changed={changed} force={force}")
-          print(f"any-changes={any_changes}")
-
-          out = os.environ["GITHUB_OUTPUT"]
-          with open(out, "a") as f:
-              f.write(f"shards={json.dumps(changed)}\n")
-              f.write(f"any={any_changes}\n")
-          GATE_EOF
-          python3 /tmp/gate.py
-
+          cd "$RUNNER_TEMP"
+          
+          # Simple approach: fetch each shard's HEAD SHA, compare against lastsync
+          # If no lastsync file exists, all shards are "changed" (first run)
+          
+          # Try to download lastsync
+          LASTSYNC=""
+          curl -sS -H "Authorization: token $GH_TOKEN"             "https://api.github.com/repos/$GITHUB_OWNER/shotdeck-thumbs/contents/.shard-lastsync.json"             -o lastsync_response.json 2>/dev/null || true
+          
+          if [ -f lastsync_response.json ] && jq -e '.content' lastsync_response.json >/dev/null 2>&1; then
+            jq -r '.content' lastsync_response.json | base64 -d > lastsync.json
+            LASTSYNC=$(cat lastsync.json)
+            echo "Loaded lastsync: $LASTSYNC"
+          else
+            echo "No lastsync file — treating all shards as changed (first run)"
+            LASTSYNC="{}"
+          fi
+          
+          CHANGED="[]"
+          ANY="false"
+          
+          for n in $(seq 0 15); do
+            REPO="shotdeck-assets-$(printf '%02d' $n)"
+            SHA=$(curl -sS -H "Authorization: token $GH_TOKEN"               "https://api.github.com/repos/$GITHUB_OWNER/$REPO/commits?per_page=1"               | jq -r '.[0].sha // empty')
+            
+            if [ -z "$SHA" ]; then
+              echo "  shard $REPO: no commits — skipping"
+              continue
+            fi
+            
+            LAST=$(echo "$LASTSYNC" | jq -r ".[\"$n\"] // .[\"shard-$(printf '%02d' $n)\"] // empty")
+            
+            if [ "$FORCE_REBUILD" = "true" ] || [ "$LAST" != "$SHA" ]; then
+              CHANGED=$(echo "$CHANGED" | jq ". + [$n]")
+              ANY="true"
+              echo "  shard $REPO: CHANGED (head=${SHA:0:8})"
+            else
+              echo "  shard $REPO: unchanged"
+            fi
+          done
+          
+          echo "Decision: changed=$CHANGED force=$FORCE_REBUILD"
+          echo "any-changes=$ANY"
+          echo "shards=$CHANGED" >> "$GITHUB_OUTPUT"
+          echo "any=$ANY" >> "$GITHUB_OUTPUT"
   # ---------------------------------------------------------------------------
   # BAKE JOB: matrix over changed shards only (or all 16 if force_rebuild).
   # Bakes BOTH 400px thumbs AND 1920px full-res WebP. Pushes to thumbs repo
