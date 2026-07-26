@@ -264,7 +264,7 @@ jobs:
           #   Inside that repo, the top-level dirs are thumbs/ and full/
           #   So baked thumbs go to <workspace>/thumbs/thumbs/{shot}.webp
           #   And baked full-res go to <workspace>/thumbs/full/{shot}.webp
-          thumbs_dir = Path("thumbs/thumbs")
+          thumbs_dir = Path("thumbs")  # FIX: flat thumbs/ dir (not nested thumbs/thumbs/)
           full_dir = Path("thumbs/full")
           thumbs_dir.mkdir(parents=True, exist_ok=True)
           full_dir.mkdir(parents=True, exist_ok=True)
@@ -358,7 +358,7 @@ jobs:
           # full/ files were baked but never committed. `git add thumbs/ full/`
           # catches both. (`git add -A` would also work but is noisier if
           # stray files ever land in the workspace.)
-          git add thumbs/ full/ || true
+          git add -A  # FIX: stage all changes (thumbs/ + full/ + root-level files)
 
           if git diff --cached --quiet; then
             echo "No new thumbnails to push"
