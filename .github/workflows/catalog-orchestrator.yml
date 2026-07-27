@@ -1,0 +1,389 @@
+# Master Catalog Orchestrator — runs on shotdeck-scraper repo
+#
+# This is the SINGLE orchestrator for the entire catalog pipeline:
+# 1. Triggers per-shard catalog builds on all 16 shard repos (parallel)
+# 2. Waits for all 16 to complete
+# 3. Fetches 16 catalog-NN.json files
+# 4. Merges into SQLite DB (fill_null mode)
+# 5. Bakes static JSON for Vercel (public/data/*.json)
+# 6. Commits db/scraper.db.gz + public/data/ to this repo
+#
+# TRIGGERS:
+# - workflow_dispatch: manual from GitHub UI or admin dash
+# - schedule: every 6 hours (fallback, single runner — not 18)
+# - repository_dispatch: fired by per-shard workflows (optional, for real-time)
+#
+# This replaces the 18 scheduled runs (16 shards + thumbs + scraper) with
+# ONE orchestrator that triggers work only when needed.
+#
+# For private repos: GA minutes are consumed. For public repos: free.
+# Use scripts/repo_visibility.py to flip repos public before running if
+# Actions billing is an issue.
+
+name: Catalog Orchestrator
+
+on:
+  workflow_dispatch:
+    inputs:
+      skip_bake:
+        description: 'Skip thumbnail baking (only build catalogs + aggregate)'
+        required: false
+        default: 'false'
+  schedule:
+    # Every 6 hours — single runner, not 18
+    - cron: "0 */6 * * *"
+  repository_dispatch:
+    types: [shard-data-updated]
+
+permissions:
+  contents: write
+
+env:
+  GITHUB_OWNER: gq8flrrij
+  SHARD_COUNT: "16"
+
+jobs:
+  orchestrate:
+    name: Orchestrate catalog pipeline
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v5
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install requests Pillow
+
+      - name: Trigger per-shard catalog builds + wait
+        env:
+          GH_TOKEN: ${{ secrets.SHARD_ACCESS_TOKEN || secrets.GITHUB_TOKEN }}
+          SKIP_BAKE: ${{ github.event.inputs.skip_bake || 'false' }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, sys, time, urllib.request, urllib.error
+
+          owner = os.environ["GITHUB_OWNER"]
+          token = os.environ["GH_TOKEN"]
+          skip_bake = os.environ.get("SKIP_BAKE", "false") == "true"
+          shard_count = int(os.environ["SHARD_COUNT"])
+
+          def gh(method, url, data=None):
+              headers = {
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "catalog-orchestrator",
+              }
+              req = urllib.request.Request(f"https://api.github.com{url}", method=method, headers=headers)
+              if data:
+                  req.data = json.dumps(data).encode()
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      return r.status, json.loads(r.read()) if r.read() else None
+              except urllib.error.HTTPError as e:
+                  return e.code, json.loads(e.read()) if e.read() else None
+
+          # Step 1: Get the "before" run IDs for each shard repo
+          print("=== Step 1: Record current run IDs ===")
+          before_ids = {}
+          for n in range(shard_count):
+              repo = f"shotdeck-assets-{n:02d}"
+              status, data = gh("GET", f"/repos/{owner}/{repo}/actions/runs?per_page=1")
+              if data and data.get("workflow_runs"):
+                  before_ids[n] = data["workflow_runs"][0]["id"]
+              else:
+                  before_ids[n] = 0
+              print(f"  Shard {n:02d}: current latest run = {before_ids[n]}")
+
+          # Step 2: Trigger workflow_dispatch on each shard repo
+          print("\n=== Step 2: Trigger per-shard catalog builds ===")
+          for n in range(shard_count):
+              repo = f"shotdeck-assets-{n:02d}"
+              inputs = {"build_catalog": "true"}
+              if not skip_bake:
+                  inputs["force_bake"] = "false"
+              status, _ = gh("POST", f"/repos/{owner}/{repo}/actions/workflows/bake-thumbnails.yml/dispatches",
+                            {"ref": "main", "inputs": inputs})
+              print(f"  Shard {n:02d}: dispatch {'✓' if status == 204 else '✗'} ({status})")
+              time.sleep(0.5)
+
+          # Step 3: Wait for all 16 new runs to appear + complete
+          print("\n=== Step 3: Wait for per-shard runs to complete ===")
+          new_run_ids = {}
+          start = time.time()
+          timeout = 1200  # 20 min
+
+          # First: detect new runs (different from before_ids)
+          for attempt in range(60):
+              for n in range(shard_count):
+                  if n in new_run_ids:
+                      continue
+                  repo = f"shotdeck-assets-{n:02d}"
+                  status, data = gh("GET", f"/repos/{owner}/{repo}/actions/runs?per_page=1")
+                  if data and data.get("workflow_runs"):
+                      latest = data["workflow_runs"][0]
+                      if latest["id"] != before_ids[n]:
+                          new_run_ids[n] = latest["id"]
+                          print(f"  Shard {n:02d}: new run detected ({latest['id']})")
+
+              if len(new_run_ids) == shard_count:
+                  break
+              if time.time() - start > 120:
+                  print(f"  Waiting for {shard_count - len(new_run_ids)} shards to start...")
+              time.sleep(5)
+
+          print(f"\n  Detected {len(new_run_ids)}/{shard_count} new runs")
+
+          # Now: wait for all to complete
+          completed = set()
+          for attempt in range(120):  # 120 × 10s = 20 min
+              for n, run_id in new_run_ids.items():
+                  if n in completed:
+                      continue
+                  repo = f"shotdeck-assets-{n:02d}"
+                  status, data = gh("GET", f"/repos/{owner}/{repo}/actions/runs/{run_id}")
+                  if data and data.get("status") == "completed":
+                      conclusion = data.get("conclusion", "unknown")
+                      completed.add(n)
+                      print(f"  Shard {n:02d}: {conclusion}")
+
+              if len(completed) == len(new_run_ids):
+                  break
+              elapsed = int(time.time() - start)
+              print(f"  [{elapsed}s] {len(completed)}/{len(new_run_ids)} completed...")
+              time.sleep(10)
+
+          failed = [n for n in new_run_ids if n not in completed]
+          succeeded = [n for n in completed]
+          print(f"\n=== Per-shard results ===")
+          print(f"  Succeeded: {len(succeeded)}/{shard_count}")
+          print(f"  Failed/timeout: {len(failed)}: {failed}")
+
+          if failed:
+              print(f"  WARNING: {len(failed)} shards failed — proceeding with available catalogs")
+
+          # Save results for next step
+          with open("shard_results.json", "w") as f:
+              json.dump({"succeeded": succeeded, "failed": failed}, f)
+          PYEOF
+
+      - name: Fetch shard catalogs + merge into SQLite
+        env:
+          GH_TOKEN: ${{ secrets.SHARD_ACCESS_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, sys, sqlite3, hashlib, re, time
+          from datetime import datetime, timezone
+          from pathlib import Path
+          import urllib.request, urllib.error
+
+          owner = os.environ["GITHUB_OWNER"]
+          token = os.environ["GH_TOKEN"]
+
+          def gh_raw(url):
+              req = urllib.request.Request(url, headers={
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.github.raw+json",
+              })
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      return r.read()
+              except:
+                  return None
+
+          # Step 4: Fetch catalog-NN.json from each shard
+          print("=== Step 4: Fetch shard catalogs ===")
+          catalogs = {}
+          for n in range(16):
+              repo = f"shotdeck-assets-{n:02d}"
+              data = gh_raw(f"https://api.github.com/repos/{owner}/{repo}/contents/catalog-{n:02d}.json")
+              if data:
+                  catalog = json.loads(data)
+                  shots = len(catalog.get("shots", []))
+                  print(f"  Shard {n:02d}: {shots} shots")
+                  catalogs[n] = catalog
+              else:
+                  print(f"  Shard {n:02d}: no catalog (skipping)")
+
+          if not catalogs:
+              print("ERROR: No catalogs fetched — aborting")
+              sys.exit(1)
+
+          # Step 5: Merge into SQLite
+          print("\n=== Step 5: Merge catalogs into SQLite ===")
+          os.makedirs("db", exist_ok=True)
+          db = sqlite3.connect("db/scraper.db")
+          db.execute("PRAGMA journal_mode=DELETE")
+
+          db.executescript("""
+          CREATE TABLE IF NOT EXISTS Title (id TEXT PRIMARY KEY, type TEXT, name TEXT,
+              createdAt DATETIME DEFAULT CURRENT_TIMESTAMP, updatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+              seasons INTEGER DEFAULT 0, episodes INTEGER DEFAULT 0, totalShots INTEGER DEFAULT 0,
+              status TEXT DEFAULT 'pending', shotsDiscovered INTEGER DEFAULT 0, shotsMetadata INTEGER DEFAULT 0,
+              shotsImages INTEGER DEFAULT 0, shotsSimilar INTEGER DEFAULT 0, jsonPath TEXT);
+          CREATE TABLE IF NOT EXISTS Season (id TEXT PRIMARY KEY, titleId TEXT, seasonNum INTEGER, UNIQUE(titleId, seasonNum));
+          CREATE TABLE IF NOT EXISTS Episode (id TEXT PRIMARY KEY, seasonId TEXT, episodeNum INTEGER, title TEXT, shotCount INTEGER DEFAULT 0, UNIQUE(seasonId, episodeNum));
+          CREATE TABLE IF NOT EXISTS Shot (id TEXT PRIMARY KEY, titleId TEXT, episodeId TEXT,
+              createdAt DATETIME DEFAULT CURRENT_TIMESTAMP, updatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+              size TEXT, filename TEXT, titleYear INTEGER, shotStatus TEXT, clipFlag TEXT,
+              detailJson TEXT, detailFetchedAt DATETIME, imagePath TEXT, imageSizeBytes INTEGER DEFAULT 0,
+              similarShotIds TEXT, similarFetchedAt DATETIME, titlePathJson TEXT);
+          CREATE INDEX IF NOT EXISTS idx_Shot_titleId ON Shot(titleId);
+          """)
+
+          total_imported = 0
+          for n, catalog in catalogs.items():
+              for t in catalog.get("titles", []):
+                  db.execute("INSERT OR IGNORE INTO Title (id, type, name) VALUES (?, ?, ?)",
+                            (t["id"], t.get("type"), t.get("name")))
+
+              for s in catalog.get("shots", []):
+                  existing = db.execute("SELECT detailJson, imagePath FROM Shot WHERE id=?", (s["id"],)).fetchone()
+                  if existing:
+                      updates = {}
+                      if not existing[0] and s.get("filters"):
+                          updates["detailJson"] = json.dumps(s["filters"])
+                      if not existing[1] and s.get("imagePath"):
+                          updates["imagePath"] = s["imagePath"]
+                      if updates:
+                          db.execute(f"UPDATE Shot SET {','.join(f'{k}=?' for k in updates)} WHERE id=?",
+                                    list(updates.values()) + [s["id"]])
+                  else:
+                      filters = json.dumps(s["filters"]) if s.get("filters") else None
+                      db.execute("""INSERT INTO Shot (id, titleId, size, filename, titleYear, shotStatus,
+                          clipFlag, detailJson, imagePath, imageSizeBytes, createdAt, updatedAt)
+                          VALUES (?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""",
+                          (s["id"], s.get("titleId"), s.get("size"), s.get("filename"),
+                           s.get("titleYear"), s.get("shotStatus"), s.get("clipFlag"),
+                           filters, s.get("imagePath"), s.get("imageSizeBytes", 0)))
+                      total_imported += 1
+
+                  # Link TV episodes
+                  if s.get("season") and s.get("episode") and s.get("titleId"):
+                      import uuid
+                      sid = db.execute("SELECT id FROM Season WHERE titleId=? AND seasonNum=?",
+                                      (s["titleId"], s["season"])).fetchone()
+                      sid = sid[0] if sid else str(uuid.uuid4())
+                      if not db.execute("SELECT 1 FROM Season WHERE id=?", (sid,)).fetchone():
+                          db.execute("INSERT INTO Season (id, titleId, seasonNum) VALUES (?,?,?)",
+                                    (sid, s["titleId"], s["season"]))
+                      eid = db.execute("SELECT id FROM Episode WHERE seasonId=? AND episodeNum=?",
+                                      (sid, s["episode"])).fetchone()
+                      eid = eid[0] if eid else str(uuid.uuid4())
+                      if not db.execute("SELECT 1 FROM Episode WHERE id=?", (eid,)).fetchone():
+                          db.execute("INSERT INTO Episode (id, seasonId, episodeNum) VALUES (?,?,?)",
+                                    (eid, sid, s["episode"]))
+                      db.execute("UPDATE Shot SET episodeId=? WHERE id=? AND episodeId IS NULL", (eid, s["id"]))
+
+              print(f"  Shard {n:02d}: {len(catalog.get('shots',[]))} shots processed")
+
+          db.commit()
+
+          # Normalize statuses
+          for r in db.execute("""SELECT t.id, COUNT(s.id), SUM(CASE WHEN s.imagePath IS NOT NULL THEN 1 ELSE 0 END),
+              SUM(CASE WHEN s.detailJson IS NOT NULL THEN 1 ELSE 0 END) FROM Title t LEFT JOIN Shot s ON s.titleId=t.id GROUP BY t.id"""):
+              status = "complete" if r[1] > 0 and r[2] > 0 and r[3] > 0 else ("in_progress" if r[1] > 0 else "pending")
+              db.execute("UPDATE Title SET status=?, totalShots=?, shotsDiscovered=? WHERE id=?", (status, r[1], r[1], r[0]))
+          db.commit()
+
+          total_shots = db.execute("SELECT COUNT(*) FROM Shot").fetchone()[0]
+          total_titles = db.execute("SELECT COUNT(*) FROM Title").fetchone()[0]
+          print(f"\n  Total: {total_titles} titles, {total_shots} shots, {total_imported} new")
+          db.close()
+          PYEOF
+
+      - name: Compress DB + bake static JSON
+        run: |
+          gzip -kf db/scraper.db
+          ls -lh db/scraper.db.gz
+
+          python3 - <<'PYEOF'
+          import json, sqlite3, hashlib, os
+          from pathlib import Path
+          from datetime import datetime, timezone
+          from collections import defaultdict
+
+          SHARD_COUNT = 16
+          OUTPUT_DIR = Path("public/data")
+          OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+          def shard_for_title(title_id):
+              return int(hashlib.md5(title_id.encode()).hexdigest(), 16) % SHARD_COUNT
+
+          def cdn_url(shard, shot_id):
+              return f"https://shotdeck-cdn-{shard:02d}.vercel.app/{shot_id}.webp"
+
+          EXCLUDE_GROUPS = {"Shot Time", "Notes", "Tags"}
+          db = sqlite3.connect("db/scraper.db")
+          db.row_factory = sqlite3.Row
+
+          # Load titles
+          titles = [dict(r) for r in db.execute("SELECT * FROM Title ORDER BY name")]
+
+          # Build per-shard lists + detail + index
+          shard_shots = defaultdict(list)
+          facets = defaultdict(lambda: defaultdict(int))
+          index = defaultdict(list)
+          detail_dir = OUTPUT_DIR / "detail"
+          detail_dir.mkdir(parents=True, exist_ok=True)
+
+          for r in db.execute("SELECT * FROM Shot"):
+              shot = dict(r)
+              shard = shard_for_title(shot["titleId"] or "0")
+              shot["cdnThumb"] = cdn_url(shard, shot["id"])
+              shot["cdnFull"] = f"https://shotdeck-cdn-{shard:02d}.vercel.app/full/{shot['id']}.webp"
+
+              if shot.get("detailJson"):
+                  try:
+                      d = json.loads(shot["detailJson"])
+                      shot["filters"] = {"tags": d.get("tags",[]), "palette": [c.lower() for c in d.get("palette",[])],
+                                        "groups": {k:[i["text"] if isinstance(i,dict) else i for i in v] for k,v in d.get("groups",{}).items() if k not in EXCLUDE_GROUPS}}
+                      for tag in d.get("tags",[]): index[f"tag:{tag}"].append(shot["id"])
+                      for c in d.get("palette",[]): index[f"palette:{c.lower()}"].append(shot["id"])
+                  except: pass
+
+              (detail_dir / f"{shard:02d}").mkdir(exist_ok=True)
+              (detail_dir / f"{shard:02d}" / f"{shot['id']}.json").write_text(json.dumps(shot, separators=(",",":"), default=str))
+              shard_shots[shard].append({"id": shot["id"], "titleId": shot["titleId"], "titleName": "",
+                                        "size": shot["size"], "cdnThumb": shot["cdnThumb"], "cdnFull": shot["cdnFull"],
+                                        "filters": shot.get("filters",{})})
+
+          for n in range(SHARD_COUNT):
+              (OUTPUT_DIR / f"list-{n:02d}.json").write_text(json.dumps(shard_shots[n], separators=(",",":"), default=str))
+          (OUTPUT_DIR / "titles.json").write_text(json.dumps(titles, separators=(",",":"), default=str))
+          (OUTPUT_DIR / "facets.json").write_text(json.dumps({k:dict(v) for k,v in facets.items()}, separators=(",",":")))
+          (OUTPUT_DIR / "index.json").write_text(json.dumps(dict(index), separators=(",",":")))
+          (OUTPUT_DIR / "manifest.json").write_text(json.dumps({"generatedAt": datetime.now(timezone.utc).isoformat(),
+              "shardCount": SHARD_COUNT, "titleCount": len(titles), "shotCount": sum(len(v) for v in shard_shots.values())},
+              separators=(",",":")))
+
+          print(f"Baked: {len(titles)} titles, {sum(len(v) for v in shard_shots.values())} shots")
+          for n in range(SHARD_COUNT):
+              p = OUTPUT_DIR / f"list-{n:02d}.json"
+              if p.exists(): print(f"  list-{n:02d}.json: {os.path.getsize(p)//1024} KB")
+          db.close()
+          PYEOF
+
+      - name: Commit + push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add db/scraper.db.gz public/data/ || true
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+            exit 0
+          fi
+          git commit -m "ci: catalog orchestrator — merged 16 shard catalogs + baked static JSON"
+          for attempt in 1 2 3; do
+            if git push; then exit 0; fi
+            git pull --rebase origin main || true
+          done
+          echo "FAILED to push after 3 attempts"
+          exit 1
