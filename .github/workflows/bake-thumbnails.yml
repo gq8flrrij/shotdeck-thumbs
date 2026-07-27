@@ -204,8 +204,8 @@ jobs:
           url = f"https://x-access-token:{token}@github.com/{owner}/{repo}.git"
           print(f"Cloning {repo} (depth 1) to {tmp} ...")
           r = subprocess.run(
-              ["git", "clone", "--depth", "1", "--filter=blob:none", url, str(tmp / "shard")],
-              capture_output=True, text=True, timeout=900,
+              ["git", "clone", "--depth", "1", url, str(tmp / "shard")],
+              capture_output=True, text=True, timeout=1200,
           )
           if r.returncode != 0:
               print(f"git clone failed: {r.stderr}", file=sys.stderr)
@@ -271,6 +271,18 @@ jobs:
 
           existing_thumbs = set() if force else {p.stem for p in thumbs_dir.glob("*.webp")}
           existing_full = set() if force else {p.stem for p in full_dir.glob("*.webp")}
+
+          # Deduplicate by shot_id (same shot may exist as .jpg + .webp)
+          seen = set()
+          unique_images = []
+          for img in images:
+              sid = img["shot_id"]
+              if sid not in seen:
+                  seen.add(sid)
+                  unique_images.append(img)
+          if len(unique_images) < len(images):
+              print(f"  Deduplicated: {len(images)} → {len(unique_images)} (removed {len(images) - len(unique_images)} duplicates)")
+          images = unique_images
 
           missing = [img for img in images
                      if img["shot_id"] not in existing_thumbs
