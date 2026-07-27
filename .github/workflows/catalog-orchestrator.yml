@@ -68,7 +68,7 @@ jobs:
           GH_TOKEN: ${{ secrets.SHARD_ACCESS_TOKEN || secrets.GITHUB_TOKEN }}
           SKIP_BAKE: ${{ github.event.inputs.skip_bake || 'false' }}
         run: |
-          python3 - <<'PYEOF'
+          cat > /tmp/orchestrate.py << 'ORCH_EOF'
           import json, os, sys, time, urllib.request, urllib.error
 
           owner = os.environ["GITHUB_OWNER"]
@@ -173,13 +173,14 @@ jobs:
           # Save results for next step
           with open("shard_results.json", "w") as f:
               json.dump({"succeeded": succeeded, "failed": failed}, f)
-          PYEOF
+          ORCH_EOF
+          python3 /tmp/orchestrate.py
 
       - name: Fetch shard catalogs + merge into SQLite
         env:
           GH_TOKEN: ${{ secrets.SHARD_ACCESS_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
-          python3 - <<'PYEOF'
+          cat > /tmp/merge.py << 'MERGE_EOF'
           import json, os, sys, sqlite3, hashlib, re, time
           from datetime import datetime, timezone
           from pathlib import Path
@@ -298,7 +299,8 @@ jobs:
           total_titles = db.execute("SELECT COUNT(*) FROM Title").fetchone()[0]
           print(f"\n  Total: {total_titles} titles, {total_shots} shots, {total_imported} new")
           db.close()
-          PYEOF
+          MERGE_EOF
+          python3 /tmp/merge.py
 
       - name: Compress DB + bake static JSON
         run: |
@@ -370,7 +372,8 @@ jobs:
               p = OUTPUT_DIR / f"list-{n:02d}.json"
               if p.exists(): print(f"  list-{n:02d}.json: {os.path.getsize(p)//1024} KB")
           db.close()
-          PYEOF
+          BAKE_EOF
+          python3 /tmp/bake.py
 
       - name: Commit + push
         run: |
