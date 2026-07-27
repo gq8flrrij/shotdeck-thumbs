@@ -87,9 +87,11 @@ jobs:
                   req.data = json.dumps(data).encode()
               try:
                   with urllib.request.urlopen(req, timeout=30) as r:
-                      return r.status, json.loads(r.read()) if r.read() else None
+                      body = r.read()
+                      return r.status, (json.loads(body) if body else None)
               except urllib.error.HTTPError as e:
-                  return e.code, json.loads(e.read()) if e.read() else None
+                  body = e.read()
+                  return e.code, (json.loads(body) if body else None)
 
           # Step 1: Get the "before" run IDs for each shard repo
           print("=== Step 1: Record current run IDs ===")
@@ -107,11 +109,9 @@ jobs:
           print("\n=== Step 2: Trigger per-shard catalog builds ===")
           for n in range(shard_count):
               repo = f"shotdeck-assets-{n:02d}"
-              inputs = {"build_catalog": "true"}
-              if not skip_bake:
-                  inputs["force_bake"] = "false"
+              # Per-shard workflow accepts workflow_dispatch with no inputs
               status, _ = gh("POST", f"/repos/{owner}/{repo}/actions/workflows/bake-thumbnails.yml/dispatches",
-                            {"ref": "main", "inputs": inputs})
+                            {"ref": "main"})
               print(f"  Shard {n:02d}: dispatch {'✓' if status == 204 else '✗'} ({status})")
               time.sleep(0.5)
 
