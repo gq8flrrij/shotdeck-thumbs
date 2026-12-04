@@ -18,7 +18,6 @@ permissions:
 env:
   GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
   GITHUB_OWNER: gq8flrrij
-  GITLAB_NAMESPACE: gq8flrrij
 
 jobs:
   mirror:
@@ -33,9 +32,20 @@ jobs:
         run: |
           REPO_NAME="${GITHUB_REPOSITORY##*/}"
           GH_URL="https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git"
-          GL_URL="https://oauth2:${GITLAB_TOKEN}@gitlab.com/${GITLAB_NAMESPACE}/${REPO_NAME}.git"
 
-          echo "Mirroring ${GITHUB_REPOSITORY} → gitlab.com/${GITLAB_NAMESPACE}/${REPO_NAME}"
+          # Auto-discover GitLab namespace from token (different from GitHub username)
+          echo "Discovering GitLab user..."
+          GL_USER=$(curl -sS -H "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
+            "https://gitlab.com/api/v4/user" | jq -r '.username // empty')
+
+          if [ -z "$GL_USER" ]; then
+            echo "ERROR: Could not authenticate to GitLab — check GITLAB_TOKEN secret"
+            exit 1
+          fi
+
+          echo "GitLab user: ${GL_USER}"
+          GL_URL="https://oauth2:${GITLAB_TOKEN}@gitlab.com/${GL_USER}/${REPO_NAME}.git"
+          echo "Mirroring ${GITHUB_REPOSITORY} → gitlab.com/${GL_USER}/${REPO_NAME}"
 
           # Clone bare from GitHub (all branches + tags)
           git clone --bare "$GH_URL" "/tmp/mirror"
@@ -43,15 +53,16 @@ jobs:
           # Create GitLab project if it doesn't exist
           STATUS=$(curl -sS -o /dev/null -w "%{http_code}" \
             -H "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
-            "https://gitlab.com/api/v4/projects/${GITLAB_NAMESPACE}%2F${REPO_NAME}")
+            "https://gitlab.com/api/v4/projects/${GL_USER}%2F${REPO_NAME}")
 
           if [ "$STATUS" = "404" ]; then
             echo "Creating GitLab project: ${REPO_NAME}"
             curl -sS -X POST \
               -H "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
               -H "Content-Type: application/json" \
-              -d "{\"name\": \"${REPO_NAME}\", \"visibility\": \"private\", \"mirror\": false}" \
+              -d "{\"name\": \"${REPO_NAME}\", \"visibility\": \"private\"}" \
               "https://gitlab.com/api/v4/projects"
+            echo "Project created"
           else
             echo "GitLab project exists (${STATUS})"
           fi
@@ -65,7 +76,7 @@ jobs:
           # Verify
           GL_STATUS=$(curl -sS -o /dev/null -w "%{http_code}" \
             -H "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
-            "https://gitlab.com/api/v4/projects/${GITLAB_NAMESPACE}%2F${REPO_NAME}")
+            "https://gitlab.com/api/v4/projects/${GL_USER}%2F${REPO_NAME}")
           echo "Verification: GitLab project status = ${GL_STATUS}"
 
           rm -rf /tmp/mirror
