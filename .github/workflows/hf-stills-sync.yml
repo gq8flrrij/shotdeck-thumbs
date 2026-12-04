@@ -1,0 +1,90 @@
+# HF Stills Sync v2 — public full-res WebP CDN mirror (runs in THIS repo)
+#
+# Why here (not in shotdeck-scraper): GA minutes are free on PUBLIC repos.
+# This repo flips public during bulk sync windows (directive: asset repos may
+# flip public temporarily), so the ~242k-file grind costs zero quota. After
+# the grind the repo flips back private — the clone + raw fetches use the
+# same-repo GITHUB_TOKEN, so weekly maintenance keeps working either way.
+#
+# v2 architecture (2026-12-05): see scripts/hf_stills_sync.py header.
+#   - materialize via raw.githubusercontent CDN (parallel HTTP workers)
+#   - plain-GET manifests w/ retries, per-partition manifest-p{i}.json,
+#     incremental writes, staging-dir uploads, arrival verification,
+#     dead-letter files, --reconcile convergence check
+#
+# Wave playbook (until "GLOBAL REMAINING ~ 0"):
+#   dispatch partition_index=0..3, partition_count=4, batch_size=25000
+#   (validation wave: batch_size=5000)
+# Final: run once with --reconcile via a manual shell step or locally.
+
+name: HF Stills Sync
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch_size:
+        description: 'Max files this run (per partition)'
+        required: false
+        default: '25000'
+      partition_count:
+        description: 'Total partitions (n)'
+        required: false
+        default: '4'
+      partition_index:
+        description: 'This run handles partition i (0-based)'
+        required: false
+        default: '0'
+  schedule:
+    - cron: "30 3 * * 0"
+
+concurrency:
+  group: stills-sync-p${{ github.event.inputs.partition_index || '0' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  HF_DATASET: hzw682fwp5/visual-reference-stills
+  PYTHONUNBUFFERED: '1'
+
+jobs:
+  sync:
+    name: Sync stills to HF (p${{ github.event.inputs.partition_index || '0' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Checkout scripts (sparse — repo is 11.6GB, only scripts/ needed)
+        # actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          sparse-checkout: |
+            scripts
+
+      - name: Set up Python
+        # actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+
+      - name: Install deps (pinned — upload semantics verified vs 1.9.2)
+        run: pip install -q "huggingface_hub==1.9.2" "requests>=2.31,<3"
+
+      - name: Blobless-clone for the file index (trees only, no blobs)
+        env:
+          GH_REPO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git clone -q --filter=blob:none --no-checkout --depth 1 \
+            "https://x-access-token:${GH_REPO_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" /tmp/thumbs
+          git -C /tmp/thumbs read-tree HEAD
+          echo "webp entries: $(git -C /tmp/thumbs ls-files -- thumbs/ full/ | wc -l)"
+
+      - name: Sync partition to HF
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          GH_REPO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python scripts/hf_stills_sync.py \
+            --partition-index "${{ github.event.inputs.partition_index || '0' }}" \
+            --partition-count "${{ github.event_name == 'schedule' && '1' || github.event.inputs.partition_count || '4' }}" \
+            --batch-size "${{ github.event.inputs.batch_size || '25000' }}"
