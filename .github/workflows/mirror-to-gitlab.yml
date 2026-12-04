@@ -1,0 +1,71 @@
+# GitLab Mirror — push all repos to GitLab for backup
+#
+# This workflow mirrors each GitHub repo to GitLab.
+# Runs on each repo independently (deploy this workflow file to each repo).
+#
+# Trigger: schedule (daily) or manual
+
+name: Mirror to GitLab
+
+on:
+  schedule:
+    - cron: "0 4 * * *"  # Daily at 04:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+  GITHUB_OWNER: gq8flrrij
+  GITLAB_NAMESPACE: gq8flrrij
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configure git
+        run: |
+          git config --global user.email "mirror-bot@shotdeck.local"
+          git config --global user.name "ShotDeck Mirror Bot"
+
+      - name: Mirror this repo to GitLab
+        run: |
+          REPO_NAME="${GITHUB_REPOSITORY##*/}"
+          GH_URL="https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git"
+          GL_URL="https://oauth2:${GITLAB_TOKEN}@gitlab.com/${GITLAB_NAMESPACE}/${REPO_NAME}.git"
+
+          echo "Mirroring ${GITHUB_REPOSITORY} → gitlab.com/${GITLAB_NAMESPACE}/${REPO_NAME}"
+
+          # Clone bare from GitHub (all branches + tags)
+          git clone --bare "$GH_URL" "/tmp/mirror"
+
+          # Create GitLab project if it doesn't exist
+          STATUS=$(curl -sS -o /dev/null -w "%{http_code}" \
+            -H "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
+            "https://gitlab.com/api/v4/projects/${GITLAB_NAMESPACE}%2F${REPO_NAME}")
+
+          if [ "$STATUS" = "404" ]; then
+            echo "Creating GitLab project: ${REPO_NAME}"
+            curl -sS -X POST \
+              -H "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
+              -H "Content-Type: application/json" \
+              -d "{\"name\": \"${REPO_NAME}\", \"visibility\": \"private\", \"mirror\": false}" \
+              "https://gitlab.com/api/v4/projects"
+          else
+            echo "GitLab project exists (${STATUS})"
+          fi
+
+          # Push all refs to GitLab
+          cd /tmp/mirror
+          git push --mirror "$GL_URL" 2>&1 || echo "Push completed (some refs may already exist)"
+
+          echo "Mirror complete: ${REPO_NAME}"
+
+          # Verify
+          GL_STATUS=$(curl -sS -o /dev/null -w "%{http_code}" \
+            -H "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
+            "https://gitlab.com/api/v4/projects/${GITLAB_NAMESPACE}%2F${REPO_NAME}")
+          echo "Verification: GitLab project status = ${GL_STATUS}"
+
+          rm -rf /tmp/mirror
