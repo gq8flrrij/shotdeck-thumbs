@@ -114,7 +114,7 @@ jobs:
           LASTSYNC=""
           curl -sS -H "Authorization: token $GH_TOKEN"             "https://api.github.com/repos/$GITHUB_OWNER/shotdeck-thumbs/contents/.shard-lastsync.json"             -o lastsync_response.json 2>/dev/null || true
           
-          if [ -f lastsync_response.json ] && jq -e '.content' lastsync_response.json >/dev/null 2>&1; then
+          if [ -f lastsync_response.json ] && jq -e 'if type == "object" then .content else null end' lastsync_response.json >/dev/null 2>&1; then
             jq -r '.content' lastsync_response.json | base64 -d > lastsync.json
             LASTSYNC=$(cat lastsync.json)
             echo "Loaded lastsync: $LASTSYNC"
@@ -128,7 +128,12 @@ jobs:
           
           for n in $(seq 0 15); do
             REPO="shotdeck-assets-$(printf '%02d' $n)"
-            SHA=$(curl -sS -H "Authorization: token $GH_TOKEN"               "https://api.github.com/repos/$GITHUB_OWNER/$REPO/commits?per_page=1"               | jq -r '.[0].sha // empty')
+            # FIX (2026-12): API can return an OBJECT ("Bad credentials" / rate-limit)
+            # instead of an array — jq '.[0]' then dies with "Cannot index object
+            # with number". Guard by type-check. Also compare the last commit
+            # touching images/ (HEAD changes on mirror-workflow commits too,
+            # which would trigger pointless full bakes).
+            SHA=$(curl -sS -H "Authorization: token $GH_TOKEN"               "https://api.github.com/repos/$GITHUB_OWNER/$REPO/commits?per_page=1&path=images"               | jq -r 'if type == "array" then (.[0].sha // empty) else empty end')
             
             if [ -z "$SHA" ]; then
               echo "  shard $REPO: no commits — skipping"
@@ -432,13 +437,14 @@ jobs:
               with urllib.request.urlopen(req, timeout=30) as r:
                   return json.loads(r.read())
 
-          # Build the new lastsync map: shard N → current HEAD SHA.
+          # Build the new lastsync map: shard N → last commit touching images/.
+          # MUST match what the detect step compares, else detect never converges.
           lastsync = {}
           for n in range(16):
               repo = f"shotdeck-assets-{n:02d}"
               try:
-                  data = gh(f"https://api.github.com/repos/{owner}/{repo}/commits?per_page=1")
-                  if data:
+                  data = gh(f"https://api.github.com/repos/{owner}/{repo}/commits?per_page=1&path=images")
+                  if isinstance(data, list) and data:
                       lastsync[str(n)] = data[0]["sha"]
               except Exception as e:
                   print(f"WARNING: shard {n} SHA fetch failed: {e}")
